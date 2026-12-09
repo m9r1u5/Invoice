@@ -263,3 +263,18 @@ input[readonly] { opacity: .75; }
 
 /* Multi-line Description / Details boxes on invoice and quote lines */
 textarea.grow { min-height: 48px; resize: none; overflow: hidden; line-height: 1.4; }
+
+/* Totals screen */
+.stats-link { color: inherit; text-decoration: none; }
+.row-btns { display: flex; gap: 8px; }
+.total-hero { text-align: center; padding: 18px 14px; }
+.total-big { font-size: 34px; font-weight: 800; color: var(--ok); margin: 4px 0; overflow-wrap: anywhere; }
+.month-table { padding: 6px 12px; }
+.mt-row { position: relative; display: grid; grid-template-columns: 1fr 1.2fr 1.2fr; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.mt-row span:not(:first-child) { text-align: right; white-space: nowrap; }
+.mt-row:last-child { border-bottom: none; }
+.mt-head { font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.mt-empty { color: var(--muted); }
+.mt-total { font-weight: 800; border-top: 2px solid var(--line); }
+.mt-bar { position: absolute; left: 0; bottom: 2px; height: 3px; border-radius: 2px; background: var(--ok); opacity: .55; }
+.paid-on { margin-top: 12px; }

@@ -3,7 +3,7 @@
    Invoices PWA — offline invoicing (IndexedDB + pdf-lib + pdf.js)
    To publish an update: bump APP_VERSION here AND VERSION in sw.js.
    ===================================================================== */
-const APP_VERSION = '1.1.2';
+const APP_VERSION = '1.2.0';
 
 /* ---------------------------------------------------------------------
    CORE: pure logic (money, VAT, dates, numbering, PDF text extraction)
@@ -93,6 +93,42 @@ const Core = {
   isDuplicate(number, invoices, exceptId) {
     const n = Core.norm(number);
     return (invoices || []).some((i) => i.id !== exceptId && Core.norm(i.number) === n);
+  },
+
+  /* ---------------- TOTALS ---------------- */
+  /** Date a paid invoice counts as paid: its "paid on" date, else its invoice date. */
+  paidDate(inv) { return inv.status === 'paid' ? (inv.paidAt || inv.date || '') : ''; },
+  inRange(d, from, to) { return !!d && (!from || d >= from) && (!to || d <= to); },
+  /** Years that have invoices or payments (newest first), always including the current year. */
+  invoiceYears(invoices, today) {
+    const ys = new Set([(today || Core.todayISO()).slice(0, 4)]);
+    (invoices || []).filter((i) => i.state === 'final').forEach((i) => {
+      if (/^\d{4}/.test(i.date || '')) ys.add(i.date.slice(0, 4));
+      const pd = Core.paidDate(i); if (/^\d{4}/.test(pd)) ys.add(pd.slice(0, 4));
+    });
+    return Array.from(ys).sort().reverse();
+  },
+  /**
+   * Totals for a period (from/to inclusive ISO dates; null = open-ended). Drafts are left out.
+   * invoiced: invoices dated in the period. paid: payments received in the period (by paid-on date).
+   * outstanding: invoices dated in the period that are not paid yet.
+   * groups: per month (YYYY-MM) or, with byYear, per year (YYYY).
+   */
+  periodTotals(invoices, from, to, byYear) {
+    const out = { invoiced: 0, invoicedCount: 0, vat: 0, paid: 0, paidCount: 0, outstanding: 0, outstandingCount: 0, groups: {} };
+    const g = (key) => (out.groups[key] = out.groups[key] || { invoiced: 0, paid: 0, count: 0 });
+    const keyOf = (d) => (byYear ? d.slice(0, 4) : d.slice(0, 7));
+    (invoices || []).filter((i) => i.state === 'final').forEach((i) => {
+      const total = i.total || 0;
+      if (Core.inRange(i.date, from, to)) {
+        out.invoiced += total; out.invoicedCount++; out.vat += i.vat || 0;
+        const k = g(keyOf(i.date)); k.invoiced += total; k.count++;
+        if (i.status !== 'paid') { out.outstanding += total; out.outstandingCount++; }
+      }
+      const pd = Core.paidDate(i);
+      if (Core.inRange(pd, from, to)) { out.paid += total; out.paidCount++; g(keyOf(pd)).paid += total; }
+    });
+    return out;
   },
 
   /* ---------------- QUOTES ---------------- */
@@ -398,7 +434,8 @@ const ICON = {
   share: '<svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.2 10.8l7.6-4.4M8.2 13.2l7.6 4.4"/></svg>',
   upload: '<svg viewBox="0 0 24 24"><path d="M12 15V3m0 0L7 8m5-5l5 5M4 19h16"/></svg>',
   copy: '<svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>',
-  edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>'
+  edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>',
+  chart: '<svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>'
 };
 
 let toastTimer;
@@ -510,12 +547,13 @@ const view = $('#view');
 async function route() {
   const h = location.hash.replace(/^#/, '') || 'home';
   const [name, arg] = h.split('/');
-  const tab = { home: 'home', quotes: 'quotes', qview: 'quotes', qedit: 'quotes', invoices: 'invoices', view: 'invoices', edit: 'invoices', customers: 'customers', items: 'items', settings: 'settings' }[name] || 'home';
+  const tab = { home: 'home', quotes: 'quotes', qview: 'quotes', qedit: 'quotes', invoices: 'invoices', view: 'invoices', edit: 'invoices', totals: 'invoices', customers: 'customers', items: 'items', settings: 'settings' }[name] || 'home';
   $$('.bottomnav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
   if (!$('#sheet').hidden) closeSheet();
   window.scrollTo(0, 0);
   try {
-    if (name === 'quotes') await renderQuotes();
+    if (name === 'totals') await renderTotals();
+    else if (name === 'quotes') await renderQuotes();
     else if (name === 'qedit') await renderQuoteEditor(arg);
     else if (name === 'qview') await renderQuoteView(arg);
     else if (name === 'invoices') await renderInvoices();
@@ -552,11 +590,13 @@ async function renderHome() {
     ${setup ? `<div class="notice"><b>Welcome!</b> Start by adding your company, logo and banking details.<div class="spacer"></div><a class="btn primary block" href="#settings">Open Settings</a></div>` : ''}
     <div class="btn-row home-new"><button class="btn primary big" id="hNew">${ICON.plus} New invoice</button><button class="btn big" id="hNewQ">${ICON.plus} New quote</button></div>
     <div class="spacer"></div>
-    <div class="stats">
+    <a class="stats stats-link" href="#totals" aria-label="Open totals">
       <div class="stat"><span>Outstanding</span><b>${money(outstanding)}</b></div>
       <div class="stat"><span>Overdue</span><b>${overdue}</b></div>
       <div class="stat"><span>Paid this month</span><b>${money(paidMonth)}</b></div>
-    </div>
+    </a>
+    <a class="btn block" href="#totals" id="hTotals">${ICON.chart} Totals by year</a>
+    <div class="spacer"></div>
     <button class="btn block" id="hImport">${ICON.upload} Import old PDF invoices</button>
     <h3>Recent invoices</h3>
     <div class="list">${invs.slice(0, 6).map(invoiceRow).join('') || '<div class="empty">No invoices yet.</div>'}</div>
@@ -578,7 +618,7 @@ let invFilter = 'all', invQuery = '';
 async function renderInvoices() {
   const all = sortInvoices(await DB.all('invoices'));
   view.innerHTML = `
-    <div class="title-row"><h1>Invoices</h1><button class="btn primary sm" id="iNew">${ICON.plus} New</button></div>
+    <div class="title-row"><h1>Invoices</h1><div class="row-btns"><a class="btn sm" href="#totals" id="iTotals">${ICON.chart} Totals</a><button class="btn primary sm" id="iNew">${ICON.plus} New</button></div></div>
     <div class="search">${ICON.search}<input type="search" id="iq" placeholder="Search number, customer or date" value="${esc(invQuery)}"></div>
     <div class="chips">${['all', 'unpaid', 'overdue', 'paid', 'draft'].map((f) => `<button class="chip ${f === invFilter ? 'on' : ''}" data-f="${f}">${f === 'all' ? 'All' : STATUS_LABEL[f] + (f === 'draft' ? 's' : '')}</button>`).join('')}</div>
     <div class="list" id="iList"></div>
@@ -925,7 +965,8 @@ async function renderInvoiceView(id) {
     </div>
     ${inv.state === 'draft' ? '<p class="muted small">Drafts print with a DRAFT watermark. Finalise to send.</p>' : `
     <h3>Payment status</h3>
-    <div class="seg">${['unpaid', 'paid', 'overdue'].map((s) => `<button class="${s} ${s === st ? 'on' : ''}" data-st="${s}">${STATUS_LABEL[s]}</button>`).join('')}</div>`}
+    <div class="seg">${['unpaid', 'paid', 'overdue'].map((s) => `<button class="${s} ${s === st ? 'on' : ''}" data-st="${s}">${STATUS_LABEL[s]}</button>`).join('')}</div>
+    ${inv.status === 'paid' ? `<label class="field paid-on"><span>Paid on (counts in Totals for this date)</span><input type="date" id="paidOn" value="${esc(inv.paidAt || inv.date || '')}"></label>` : ''}`}
     <h3>Actions</h3>
     <div class="btn-row">
       <button class="btn" id="aEdit">${ICON.edit} ${imported ? 'Edit details' : 'Edit'}</button>
@@ -946,6 +987,13 @@ async function renderInvoiceView(id) {
       toast('Marked as ' + STATUS_LABEL[inv.status]);
       renderInvoiceView(id);
     };
+  });
+  if ($('#paidOn')) $('#paidOn').addEventListener('change', async (e) => {
+    if (!e.target.value) { e.target.value = inv.paidAt || inv.date || ''; return; }
+    inv.paidAt = e.target.value;
+    inv.updatedAt = Date.now();
+    await DB.put('invoices', inv);
+    toast('Paid on ' + Core.fmtDate(inv.paidAt));
   });
   $('#aEdit').onclick = () => { if (imported) importedDetailsForm(inv); else location.hash = '#edit/' + inv.id; };
   if (!imported) $('#aDup').onclick = () => {
@@ -989,6 +1037,76 @@ function importedDetailsForm(inv) {
     closeSheet(); toast('Saved');
     renderInvoiceView(inv.id);
   };
+}
+
+/* ---------------------------------------------------------------------
+   TOTALS (paid / invoiced / outstanding for a year, all time, or a date range)
+   --------------------------------------------------------------------- */
+let tPeriod = null, tFrom = '', tTo = ''; // remembered while the app is open
+async function renderTotals() {
+  const invoices = await DB.all('invoices');
+  const years = Core.invoiceYears(invoices);
+  if (!tPeriod) tPeriod = Core.todayISO().slice(0, 4);
+  view.innerHTML = `
+    <div class="title-row"><h1>Totals</h1><a class="btn sm" href="#invoices">Invoices</a></div>
+    <div class="card">
+      <label class="field"><span>Time frame</span><select id="tPeriod">
+        ${years.map((y) => `<option value="${y}" ${tPeriod === y ? 'selected' : ''}>${y}</option>`).join('')}
+        <option value="all" ${tPeriod === 'all' ? 'selected' : ''}>All time</option>
+        <option value="custom" ${tPeriod === 'custom' ? 'selected' : ''}>Custom dates…</option>
+      </select></label>
+      <div class="grid2" id="tCustom" ${tPeriod === 'custom' ? '' : 'hidden'}>
+        <label class="field"><span>From</span><input type="date" id="tFrom" value="${esc(tFrom)}"></label>
+        <label class="field"><span>To</span><input type="date" id="tTo" value="${esc(tTo)}"></label>
+      </div>
+    </div>
+    <div id="tOut"></div>`;
+  const draw = () => {
+    let from = null, to = null, label;
+    if (tPeriod === 'all') label = 'All time';
+    else if (tPeriod === 'custom') {
+      from = tFrom || null; to = tTo || null;
+      if (from && to && from > to) { $('#tOut').innerHTML = '<div class="empty">“From” is after “To”.</div>'; return; }
+      label = (from ? Core.fmtDate(from) : 'Start') + ' – ' + (to ? Core.fmtDate(to) : 'today');
+    } else { from = tPeriod + '-01-01'; to = tPeriod + '-12-31'; label = tPeriod; }
+    const byYear = tPeriod === 'all' || (tPeriod === 'custom' && (!from || !to || to.slice(0, 4) !== from.slice(0, 4)));
+    const t = Core.periodTotals(invoices, from, to, byYear);
+    // rows: every month of a chosen year; otherwise only months/years with activity
+    let keys = Object.keys(t.groups).sort();
+    if (/^\d{4}$/.test(tPeriod)) keys = Array.from({ length: 12 }, (_, m) => tPeriod + '-' + String(m + 1).padStart(2, '0'));
+    const max = Math.max(1, ...keys.map((k) => Math.max((t.groups[k] || {}).paid || 0, (t.groups[k] || {}).invoiced || 0)));
+    const nameOf = (k) => (k.length === 4 ? k : MONTHS[+k.slice(5, 7) - 1] + (tPeriod === 'custom' ? ' ' + k.slice(0, 4) : ''));
+    const list = sortInvoices(invoices.filter((i) => i.state === 'final' && (Core.inRange(i.date, from, to) || Core.inRange(Core.paidDate(i), from, to))));
+    $('#tOut').innerHTML = `
+      <div class="card total-hero">
+        <div class="muted small">Total paid · ${esc(label)}</div>
+        <div class="total-big" id="tPaid">${money(t.paid)}</div>
+        <div class="muted small">${t.paidCount} payment${t.paidCount === 1 ? '' : 's'} received</div>
+      </div>
+      <div class="stats">
+        <div class="stat"><span>Invoiced</span><b id="tInvoiced">${money(t.invoiced)}</b></div>
+        <div class="stat"><span>Outstanding</span><b id="tOutstanding">${money(t.outstanding)}</b></div>
+        <div class="stat"><span>VAT invoiced</span><b id="tVat">${money(t.vat)}</b></div>
+      </div>
+      <p class="muted small" style="margin-top:-4px">${t.invoicedCount} invoice${t.invoicedCount === 1 ? '' : 's'} dated in this period${t.outstandingCount ? `, ${t.outstandingCount} not paid yet` : ''}. Paid counts by the date the money came in; drafts are not counted.</p>
+      ${keys.length ? `<h3>${byYear ? 'By year' : 'By month'}</h3>
+      <div class="card month-table">
+        <div class="mt-row mt-head"><span>${byYear ? 'Year' : 'Month'}</span><span>Invoiced</span><span>Paid</span></div>
+        ${keys.map((k) => { const r = t.groups[k] || { invoiced: 0, paid: 0 }; return `
+        <div class="mt-row ${r.invoiced || r.paid ? '' : 'mt-empty'}">
+          <span>${esc(nameOf(k))}</span><span>${r.invoiced ? money(r.invoiced) : '–'}</span><span><b>${r.paid ? money(r.paid) : '–'}</b></span>
+          <i class="mt-bar" style="width:${Math.round((r.paid / max) * 100)}%"></i>
+        </div>`; }).join('')}
+        <div class="mt-row mt-total"><span>Total</span><span>${money(t.invoiced)}</span><span><b>${money(t.paid)}</b></span></div>
+      </div>` : ''}
+      <h3>Invoices in this period</h3>
+      <div class="list" id="tList">${list.map(invoiceRow).join('') || '<div class="empty">No invoices in this period.</div>'}</div>`;
+    bindOpen($('#tOut'));
+  };
+  draw();
+  $('#tPeriod').onchange = (e) => { tPeriod = e.target.value; $('#tCustom').hidden = tPeriod !== 'custom'; draw(); };
+  $('#tFrom').onchange = (e) => { tFrom = e.target.value; draw(); };
+  $('#tTo').onchange = (e) => { tTo = e.target.value; draw(); };
 }
 
 /* ---------------------------------------------------------------------
